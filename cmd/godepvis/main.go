@@ -12,20 +12,32 @@ import (
 	"github.com/aqylsoft/godepvis/internal/collector"
 	"github.com/aqylsoft/godepvis/internal/domain"
 	"github.com/aqylsoft/godepvis/internal/formatter"
+	"github.com/aqylsoft/godepvis/internal/mcp"
 	"github.com/aqylsoft/godepvis/internal/roaster"
 )
 
 func main() {
 	var (
-		file     = flag.String("file", "", "analyze a single file")
-		savage   = flag.Bool("savage", false, "no mercy mode")
-		gentle   = flag.Bool("gentle", false, "be a bit nicer")
-		lang     = flag.String("lang", "en", "roast language (en, ru)")
-		maxSins  = flag.Int("max", 20, "max sins to roast")
-		dryRun   = flag.Bool("dry", false, "find sins but skip LLM (free preview)")
-		provider = flag.String("provider", "", "force provider: anthropic, openai, ollama")
+		file      = flag.String("file", "", "analyze a single file")
+		savage    = flag.Bool("savage", false, "no mercy mode")
+		gentle    = flag.Bool("gentle", false, "be a bit nicer")
+		lang      = flag.String("lang", "en", "roast language (en, ru)")
+		maxSins   = flag.Int("max", 20, "max sins to roast")
+		dryRun    = flag.Bool("dry", false, "find sins but skip LLM (free preview)")
+		provider  = flag.String("provider", "", "force provider: anthropic, openai, ollama")
+		mcpServer = flag.Bool("mcp", false, "run as MCP server for Claude Code integration")
 	)
 	flag.Parse()
+
+	// Run as MCP server if requested
+	if *mcpServer {
+		server := mcp.NewServer()
+		if err := server.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "MCP server error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	// Auto-detect provider
 	var llmProvider roaster.Provider
