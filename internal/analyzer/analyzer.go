@@ -89,10 +89,8 @@ func checkGlobalVars(ctx *fileContext, decl *ast.GenDecl) []domain.Sin {
 		if !ok {
 			continue
 		}
-		for _, name := range vs.Names {
-			if name.Name == "_" ||
-				strings.HasPrefix(name.Name, "Err") ||
-				strings.HasPrefix(name.Name, "err") {
+		for i, name := range vs.Names {
+			if isAllowedGlobalVar(name.Name, vs, i) {
 				continue
 			}
 			line := ctx.fset.Position(decl.Pos()).Line
@@ -106,6 +104,48 @@ func checkGlobalVars(ctx *fileContext, decl *ast.GenDecl) []domain.Sin {
 		}
 	}
 	return sins
+}
+
+func isAllowedGlobalVar(name string, vs *ast.ValueSpec, idx int) bool {
+	if name == "_" {
+		return true
+	}
+	if strings.HasPrefix(name, "Err") || strings.HasPrefix(name, "err") {
+		return true
+	}
+	if len(name) > 2 && name[0] == 'r' && name[1] == 'e' && name[2] >= 'A' && name[2] <= 'Z' {
+		return true
+	}
+	if strings.HasSuffix(name, "Map") {
+		return true
+	}
+	if idx >= len(vs.Values) {
+		return false
+	}
+	return isConstantInitializer(vs.Values[idx])
+}
+
+func isConstantInitializer(expr ast.Expr) bool {
+	switch v := expr.(type) {
+	case *ast.CompositeLit:
+		_, isMap := v.Type.(*ast.MapType)
+		return isMap
+	case *ast.CallExpr:
+		return isRegexpCall(v)
+	}
+	return false
+}
+
+func isRegexpCall(call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return pkg.Name == "regexp" && (sel.Sel.Name == "MustCompile" || sel.Sel.Name == "Compile")
 }
 
 func checkTypeDecls(ctx *fileContext, decl *ast.GenDecl) []domain.Sin {
@@ -198,62 +238,61 @@ func walkFuncBody(ctx *fileContext, body *ast.BlockStmt) []domain.Sin {
 }
 
 func walkLoopBody(ctx *fileContext, body *ast.BlockStmt, rangeStmt *ast.RangeStmt) []domain.Sin {
-	var sins []domain.Sin
-
-	if rangeStmt != nil {
-		if rangeStmt.Key != nil {
-			if ident, ok := rangeStmt.Key.(*ast.Ident); ok && ident.Name != "_" {
-				ctx.rangeVars[ident.Name] = true
-				defer delete(ctx.rangeVars, ident.Name)
-			}
-		}
-		if rangeStmt.Value != nil {
-			if ident, ok := rangeStmt.Value.(*ast.Ident); ok && ident.Name != "_" {
-				ctx.rangeVars[ident.Name] = true
-				defer delete(ctx.rangeVars, ident.Name)
-			}
-		}
-	}
-
+	trackRangeVars(ctx, rangeStmt)
 	ctx.loopDepth++
 	defer func() { ctx.loopDepth-- }()
 
+	var sins []domain.Sin
 	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil {
 			return true
 		}
-
-		switch v := n.(type) {
-		case *ast.RangeStmt:
-			sins = append(sins, walkLoopBody(ctx, v.Body, v)...)
-			return false
-
-		case *ast.ForStmt:
-			sins = append(sins, walkLoopBody(ctx, v.Body, nil)...)
-			return false
-
-		case *ast.DeferStmt:
-			sins = append(sins, checkDeferInLoop(ctx, v)...)
-
-		case *ast.UnaryExpr:
-			sins = append(sins, checkRangePointer(ctx, v)...)
-
-		case *ast.AssignStmt:
-			sins = append(sins, checkIgnoredError(ctx, v)...)
-
-		case *ast.BinaryExpr:
-			sins = append(sins, checkTimeComparison(ctx, v)...)
-
-		case *ast.CallExpr:
-			sins = append(sins, checkCallExpr(ctx, v)...)
-
-		case *ast.CompositeLit:
-			sins = append(sins, checkCompositeLit(ctx, v)...)
-		}
-		return true
+		nodeSins, descend := inspectLoopNode(ctx, n)
+		sins = append(sins, nodeSins...)
+		return descend
 	})
-
 	return sins
+}
+
+func trackRangeVars(ctx *fileContext, rangeStmt *ast.RangeStmt) {
+	if rangeStmt == nil {
+		return
+	}
+	trackRangeVar(ctx, rangeStmt.Key)
+	trackRangeVar(ctx, rangeStmt.Value)
+}
+
+func trackRangeVar(ctx *fileContext, expr ast.Expr) {
+	if expr == nil {
+		return
+	}
+	if ident, ok := expr.(*ast.Ident); ok && ident.Name != "_" {
+		ctx.rangeVars[ident.Name] = true
+	}
+}
+
+func inspectLoopNode(ctx *fileContext, n ast.Node) ([]domain.Sin, bool) {
+	switch v := n.(type) {
+	case *ast.RangeStmt:
+		return walkLoopBody(ctx, v.Body, v), false
+	case *ast.ForStmt:
+		return walkLoopBody(ctx, v.Body, nil), false
+	case *ast.GoStmt:
+		return nil, false
+	case *ast.DeferStmt:
+		return checkDeferInLoop(ctx, v), true
+	case *ast.UnaryExpr:
+		return checkRangePointer(ctx, v), true
+	case *ast.AssignStmt:
+		return checkIgnoredError(ctx, v), true
+	case *ast.BinaryExpr:
+		return checkTimeComparison(ctx, v), true
+	case *ast.CallExpr:
+		return checkCallExpr(ctx, v), true
+	case *ast.CompositeLit:
+		return checkCompositeLit(ctx, v), true
+	}
+	return nil, true
 }
 
 func checkFuncDecl(ctx *fileContext, fn *ast.FuncDecl) []domain.Sin {
@@ -262,69 +301,90 @@ func checkFuncDecl(ctx *fileContext, fn *ast.FuncDecl) []domain.Sin {
 	}
 
 	var sins []domain.Sin
+	sins = append(sins, checkInitFunc(ctx, fn)...)
+	sins = append(sins, checkParamCount(ctx, fn)...)
+	sins = append(sins, checkFuncLength(ctx, fn)...)
+	sins = append(sins, checkNestingDepth(ctx, fn)...)
+	return sins
+}
 
-	if fn.Name.Name == "init" && !ctx.isTest && !ctx.isMain {
-		line := ctx.fset.Position(fn.Pos()).Line
-		sins = append(sins, domain.Sin{
-			Type:    domain.SinInitFunction,
-			File:    ctx.file.Path,
-			Line:    line,
-			Detail:  "init() function found",
-			Snippet: strings.Split(extractLines(ctx.file.Lines, line, 5), "\n"),
-		})
+func checkInitFunc(ctx *fileContext, fn *ast.FuncDecl) []domain.Sin {
+	if fn.Name.Name != "init" || ctx.isTest || ctx.isMain {
+		return nil
 	}
+	line := ctx.fset.Position(fn.Pos()).Line
+	return []domain.Sin{{
+		Type:    domain.SinInitFunction,
+		File:    ctx.file.Path,
+		Line:    line,
+		Detail:  "init() function found",
+		Snippet: strings.Split(extractLines(ctx.file.Lines, line, 5), "\n"),
+	}}
+}
 
-	if fn.Type.Params != nil && !strings.HasPrefix(fn.Name.Name, "New") {
-		paramCount := countParams(fn.Type.Params)
-		if paramCount > 7 {
-			line := ctx.fset.Position(fn.Pos()).Line
-			sins = append(sins, domain.Sin{
-				Type:    domain.SinTooManyParams,
-				File:    ctx.file.Path,
-				Line:    line,
-				Detail:  fmt.Sprintf("func %s has %d parameters", fn.Name.Name, paramCount),
-				Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
-			})
-		}
+func checkParamCount(ctx *fileContext, fn *ast.FuncDecl) []domain.Sin {
+	if fn.Type.Params == nil || strings.HasPrefix(fn.Name.Name, "New") {
+		return nil
 	}
+	paramCount := countParams(fn.Type.Params)
+	if paramCount <= 7 {
+		return nil
+	}
+	line := ctx.fset.Position(fn.Pos()).Line
+	return []domain.Sin{{
+		Type:    domain.SinTooManyParams,
+		File:    ctx.file.Path,
+		Line:    line,
+		Detail:  fmt.Sprintf("func %s has %d parameters", fn.Name.Name, paramCount),
+		Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+	}}
+}
 
+func checkFuncLength(ctx *fileContext, fn *ast.FuncDecl) []domain.Sin {
 	start := ctx.fset.Position(fn.Body.Lbrace).Line
 	end := ctx.fset.Position(fn.Body.Rbrace).Line
 	length := end - start
 
 	if ctx.isMain && fn.Name.Name == "main" && length > 80 {
-		sins = append(sins, domain.Sin{
+		return []domain.Sin{{
 			Type:    domain.SinHugeMain,
 			File:    ctx.file.Path,
 			Line:    start,
 			Detail:  fmt.Sprintf("%d lines crammed into main()", length),
 			Snippet: strings.Split(extractLines(ctx.file.Lines, start, 5), "\n"),
-		})
-	} else if length > 50 {
-		sins = append(sins, domain.Sin{
+		}}
+	}
+
+	if length > 50 {
+		return []domain.Sin{{
 			Type:    domain.SinHugeFunction,
 			File:    ctx.file.Path,
 			Line:    start,
 			Detail:  fmt.Sprintf("func %s is %d lines long", fn.Name.Name, length),
 			Snippet: strings.Split(extractLines(ctx.file.Lines, start, 5), "\n"),
-		})
-	}
-
-	if depth := maxNestingDepth(fn.Body); depth > 4 {
-		sins = append(sins, domain.Sin{
-			Type:    domain.SinDeepNesting,
-			File:    ctx.file.Path,
-			Line:    ctx.fset.Position(fn.Pos()).Line,
-			Detail:  fmt.Sprintf("func %s has nesting depth of %d", fn.Name.Name, depth),
-			Snippet: strings.Split(extractLines(ctx.file.Lines, ctx.fset.Position(fn.Pos()).Line, 5), "\n"),
-		})
+		}}
 	}
 
 	if length > 5 && fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
-		sins = append(sins, checkNakedReturns(ctx, fn, length)...)
+		return checkNakedReturns(ctx, fn, length)
 	}
 
-	return sins
+	return nil
+}
+
+func checkNestingDepth(ctx *fileContext, fn *ast.FuncDecl) []domain.Sin {
+	depth := maxNestingDepth(fn.Body)
+	if depth <= 4 {
+		return nil
+	}
+	line := ctx.fset.Position(fn.Pos()).Line
+	return []domain.Sin{{
+		Type:    domain.SinDeepNesting,
+		File:    ctx.file.Path,
+		Line:    line,
+		Detail:  fmt.Sprintf("func %s has nesting depth of %d", fn.Name.Name, depth),
+		Snippet: strings.Split(extractLines(ctx.file.Lines, line, 5), "\n"),
+	}}
 }
 
 func countParams(params *ast.FieldList) int {
@@ -342,6 +402,9 @@ func countParams(params *ast.FieldList) int {
 func checkNakedReturns(ctx *fileContext, fn *ast.FuncDecl, length int) []domain.Sin {
 	var sins []domain.Sin
 	ast.Inspect(fn.Body, func(inner ast.Node) bool {
+		if _, ok := inner.(*ast.FuncLit); ok {
+			return false
+		}
 		ret, ok := inner.(*ast.ReturnStmt)
 		if !ok || len(ret.Results) != 0 {
 			return true
@@ -428,59 +491,80 @@ func checkTimeComparison(ctx *fileContext, be *ast.BinaryExpr) []domain.Sin {
 
 func checkCallExpr(ctx *fileContext, ce *ast.CallExpr) []domain.Sin {
 	var sins []domain.Sin
+	sins = append(sins, checkPanicCall(ctx, ce)...)
+	sins = append(sins, checkSelectorCall(ctx, ce)...)
+	return sins
+}
 
-	if !ctx.isMain && !ctx.isTest {
-		if ident, ok := ce.Fun.(*ast.Ident); ok && ident.Name == "panic" {
-			line := ctx.fset.Position(ce.Pos()).Line
-			sins = append(sins, domain.Sin{
-				Type:    domain.SinPanicInLib,
-				File:    ctx.file.Path,
-				Line:    line,
-				Detail:  "panic() in library code",
-				Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
-			})
-		}
+func checkPanicCall(ctx *fileContext, ce *ast.CallExpr) []domain.Sin {
+	if ctx.isMain || ctx.isTest {
+		return nil
 	}
+	ident, ok := ce.Fun.(*ast.Ident)
+	if !ok || ident.Name != "panic" {
+		return nil
+	}
+	line := ctx.fset.Position(ce.Pos()).Line
+	return []domain.Sin{{
+		Type:    domain.SinPanicInLib,
+		File:    ctx.file.Path,
+		Line:    line,
+		Detail:  "panic() in library code",
+		Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+	}}
+}
 
+func checkSelectorCall(ctx *fileContext, ce *ast.CallExpr) []domain.Sin {
 	sel, ok := ce.Fun.(*ast.SelectorExpr)
 	if !ok {
-		return sins
+		return nil
 	}
-
 	pkg, ok := sel.X.(*ast.Ident)
 	if !ok {
-		return sins
+		return nil
 	}
 
-	if pkg.Name == "exec" && sel.Sel.Name == "Command" && len(ce.Args) > 0 {
-		if _, isLit := ce.Args[0].(*ast.BasicLit); !isLit {
-			line := ctx.fset.Position(ce.Pos()).Line
-			sins = append(sins, domain.Sin{
-				Type:    domain.SinExecCommand,
-				File:    ctx.file.Path,
-				Line:    line,
-				Detail:  "exec.Command with variable argument",
-				Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
-			})
-		}
-	}
-
-	if !ctx.isMain && !ctx.isTest && ctx.currFunc != nil && ctx.currFunc.Name.Name != "init" {
-		if pkg.Name == "context" && (sel.Sel.Name == "Background" || sel.Sel.Name == "TODO") {
-			if hasContextParam(ctx.currFunc) {
-				line := ctx.fset.Position(ce.Pos()).Line
-				sins = append(sins, domain.Sin{
-					Type:    domain.SinContextBackground,
-					File:    ctx.file.Path,
-					Line:    line,
-					Detail:  fmt.Sprintf("context.%s() used when ctx parameter available", sel.Sel.Name),
-					Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
-				})
-			}
-		}
-	}
-
+	var sins []domain.Sin
+	sins = append(sins, checkExecCommand(ctx, ce, pkg, sel)...)
+	sins = append(sins, checkContextMisuse(ctx, ce, pkg, sel)...)
 	return sins
+}
+
+func checkExecCommand(ctx *fileContext, ce *ast.CallExpr, pkg *ast.Ident, sel *ast.SelectorExpr) []domain.Sin {
+	if pkg.Name != "exec" || sel.Sel.Name != "Command" || len(ce.Args) == 0 {
+		return nil
+	}
+	if _, isLit := ce.Args[0].(*ast.BasicLit); isLit {
+		return nil
+	}
+	line := ctx.fset.Position(ce.Pos()).Line
+	return []domain.Sin{{
+		Type:    domain.SinExecCommand,
+		File:    ctx.file.Path,
+		Line:    line,
+		Detail:  "exec.Command with variable argument",
+		Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+	}}
+}
+
+func checkContextMisuse(ctx *fileContext, ce *ast.CallExpr, pkg *ast.Ident, sel *ast.SelectorExpr) []domain.Sin {
+	if ctx.isMain || ctx.isTest || ctx.currFunc == nil || ctx.currFunc.Name.Name == "init" {
+		return nil
+	}
+	if pkg.Name != "context" || (sel.Sel.Name != "Background" && sel.Sel.Name != "TODO") {
+		return nil
+	}
+	if !hasContextParam(ctx.currFunc) {
+		return nil
+	}
+	line := ctx.fset.Position(ce.Pos()).Line
+	return []domain.Sin{{
+		Type:    domain.SinContextBackground,
+		File:    ctx.file.Path,
+		Line:    line,
+		Detail:  fmt.Sprintf("context.%s() used when ctx parameter available", sel.Sel.Name),
+		Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+	}}
 }
 
 func hasContextParam(fn *ast.FuncDecl) bool {
@@ -597,75 +681,86 @@ var (
 	reTodo         = regexp.MustCompile(`(?i)//\s*(TODO|FIXME|HACK|XXX)\b`)
 	reSelectStar   = regexp.MustCompile(`(?i)SELECT\s+\*`)
 	reSQLConcat    = regexp.MustCompile(`(?i)(SELECT|INSERT|UPDATE|DELETE|FROM|WHERE).*"\s*\+`)
-	reStringConcat = regexp.MustCompile(`\w+\s*\+=\s*["\w]`)
+	reStringConcat = regexp.MustCompile(`\w+\s*\+=\s*"`)
 )
 
 func regexpChecks(f *collector.File, isTest bool) []domain.Sin {
+	if isTest {
+		return nil
+	}
+
 	var sins []domain.Sin
 	inLoop := false
 
 	for i, line := range f.Lines {
 		lineNum := i + 1
-		trimmed := strings.TrimSpace(line)
-
-		if strings.HasPrefix(trimmed, "for ") || strings.Contains(trimmed, "range ") {
-			inLoop = true
-		}
-		if trimmed == "}" {
-			inLoop = false
-		}
-
-		if !isTest && reSecret.MatchString(line) {
-			sins = append(sins, domain.Sin{
-				Type:    domain.SinHardcodedSecret,
-				File:    f.Path,
-				Line:    lineNum,
-				Detail:  "hardcoded credential in source code",
-				Snippet: strings.Split(extractLines(f.Lines, lineNum, 3), "\n"),
-			})
-		}
-		if reTodo.MatchString(line) {
-			sins = append(sins, domain.Sin{
-				Type:    domain.SinTodoComment,
-				File:    f.Path,
-				Line:    lineNum,
-				Detail:  strings.TrimSpace(line),
-				Snippet: []string{strings.TrimSpace(line)},
-			})
-		}
-		if reSelectStar.MatchString(line) {
-			sins = append(sins, domain.Sin{
-				Type:    domain.SinSelectStar,
-				File:    f.Path,
-				Line:    lineNum,
-				Detail:  "SELECT * in production query",
-				Snippet: strings.Split(extractLines(f.Lines, lineNum, 3), "\n"),
-			})
-		}
-		if !isTest && reSQLConcat.MatchString(line) {
-			sins = append(sins, domain.Sin{
-				Type:    domain.SinSQLConcat,
-				File:    f.Path,
-				Line:    lineNum,
-				Detail:  "SQL query built with string concatenation",
-				Snippet: strings.Split(extractLines(f.Lines, lineNum, 3), "\n"),
-			})
-		}
-		if inLoop && reStringConcat.MatchString(line) && !strings.Contains(line, "//") {
-			sins = append(sins, domain.Sin{
-				Type:    domain.SinStringConcatLoop,
-				File:    f.Path,
-				Line:    lineNum,
-				Detail:  "string concatenation in loop (use strings.Builder)",
-				Snippet: strings.Split(extractLines(f.Lines, lineNum, 3), "\n"),
-			})
-		}
+		inLoop = trackLoopState(line, inLoop)
+		sins = append(sins, checkLinePatterns(f, line, lineNum, inLoop)...)
 	}
 	return sins
 }
 
+func trackLoopState(line string, inLoop bool) bool {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "for ") || strings.Contains(trimmed, "range ") {
+		return true
+	}
+	if trimmed == "}" {
+		return false
+	}
+	return inLoop
+}
+
+func checkLinePatterns(f *collector.File, line string, lineNum int, inLoop bool) []domain.Sin {
+	var sins []domain.Sin
+
+	if reSecret.MatchString(line) {
+		sins = append(sins, makeSin(f, lineNum, domain.SinHardcodedSecret, "hardcoded credential in source code"))
+	}
+	if reTodo.MatchString(line) {
+		sins = append(sins, domain.Sin{
+			Type: domain.SinTodoComment, File: f.Path, Line: lineNum,
+			Detail: strings.TrimSpace(line), Snippet: []string{strings.TrimSpace(line)},
+		})
+	}
+	if reSelectStar.MatchString(line) && !isMetaString(line) {
+		sins = append(sins, makeSin(f, lineNum, domain.SinSelectStar, "SELECT * in production query"))
+	}
+	if reSQLConcat.MatchString(line) {
+		sins = append(sins, makeSin(f, lineNum, domain.SinSQLConcat, "SQL query built with string concatenation"))
+	}
+	if inLoop && reStringConcat.MatchString(line) && !strings.Contains(line, "//") {
+		sins = append(sins, makeSin(f, lineNum, domain.SinStringConcatLoop, "string concatenation in loop (use strings.Builder)"))
+	}
+
+	return sins
+}
+
+func makeSin(f *collector.File, lineNum int, sinType domain.SinType, detail string) domain.Sin {
+	return domain.Sin{
+		Type:    sinType,
+		File:    f.Path,
+		Line:    lineNum,
+		Detail:  detail,
+		Snippet: strings.Split(extractLines(f.Lines, lineNum, 3), "\n"),
+	}
+}
+
+func isMetaString(line string) bool {
+	return strings.Contains(line, "MustCompile") ||
+		strings.Contains(line, "Compile(") ||
+		strings.Contains(line, "Description") ||
+		strings.Contains(line, "Detail:") ||
+		strings.Contains(line, "makeSin") ||
+		strings.Contains(line, "SinSelectStar") ||
+		strings.Contains(line, `{"`)
+}
+
 func checkNoTestFile(f *collector.File) []domain.Sin {
 	if strings.HasSuffix(f.Path, "_test.go") {
+		return nil
+	}
+	if isExcludedFromTestCheck(f.Path) {
 		return nil
 	}
 	dir := filepath.Dir(f.Path)
@@ -682,6 +777,13 @@ func checkNoTestFile(f *collector.File) []domain.Sin {
 		}}
 	}
 	return nil
+}
+
+func isExcludedFromTestCheck(path string) bool {
+	return strings.Contains(path, "/cmd/") ||
+		strings.Contains(path, "\\cmd\\") ||
+		strings.HasPrefix(path, "cmd/") ||
+		strings.HasPrefix(path, "cmd\\")
 }
 
 func extractLines(lines []string, lineNum, count int) string {

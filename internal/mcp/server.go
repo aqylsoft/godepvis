@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/aqylsoft/godepvis/internal/analyzer"
 	"github.com/aqylsoft/godepvis/internal/collector"
@@ -202,26 +203,9 @@ func (s *Server) handleToolsCall(req *Request) {
 }
 
 func (s *Server) handleAnalyzeCode(req *Request, args json.RawMessage) {
-	var params struct {
-		Path      string `json:"path"`
-		MaxIssues int    `json:"max_issues"`
-	}
-	params.Path = "."
-	params.MaxIssues = 20
+	params := parseAnalyzeParams(args)
+	path := resolvePath(params.Path)
 
-	if len(args) > 0 {
-		json.Unmarshal(args, &params)
-	}
-
-	// Resolve path
-	path := params.Path
-	if !filepath.IsAbs(path) {
-		if cwd, err := os.Getwd(); err == nil {
-			path = filepath.Join(cwd, path)
-		}
-	}
-
-	// Collect files
 	files, err := collector.Collect(path)
 	if err != nil {
 		s.sendToolResult(req.ID, fmt.Sprintf("Error collecting files: %v", err), true)
@@ -233,7 +217,43 @@ func (s *Server) handleAnalyzeCode(req *Request, args json.RawMessage) {
 		return
 	}
 
-	// Analyze
+	allSins := analyzeAllFiles(files)
+	if len(allSins) == 0 {
+		s.sendToolResult(req.ID, fmt.Sprintf("No issues found in %d files. The code looks clean!", len(files)), false)
+		return
+	}
+
+	if params.MaxIssues > 0 && len(allSins) > params.MaxIssues {
+		allSins = allSins[:params.MaxIssues]
+	}
+
+	s.sendToolResult(req.ID, formatSinsOutput(allSins, len(files)), false)
+}
+
+type analyzeParams struct {
+	Path      string `json:"path"`
+	MaxIssues int    `json:"max_issues"`
+}
+
+func parseAnalyzeParams(args json.RawMessage) analyzeParams {
+	params := analyzeParams{Path: ".", MaxIssues: 20}
+	if len(args) > 0 {
+		json.Unmarshal(args, &params)
+	}
+	return params
+}
+
+func resolvePath(path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		return filepath.Join(cwd, path)
+	}
+	return path
+}
+
+func analyzeAllFiles(files []*collector.File) []domain.Sin {
 	seenNoTest := map[string]bool{}
 	var allSins []domain.Sin
 	for _, f := range files {
@@ -247,43 +267,34 @@ func (s *Server) handleAnalyzeCode(req *Request, args json.RawMessage) {
 			allSins = append(allSins, sin)
 		}
 	}
+	return allSins
+}
 
-	if len(allSins) == 0 {
-		s.sendToolResult(req.ID, fmt.Sprintf("No issues found in %d files. The code looks clean!", len(files)), false)
-		return
-	}
+func formatSinsOutput(sins []domain.Sin, fileCount int) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Found %d issues in %d files:\n\n", len(sins), fileCount)
 
-	// Limit results
-	if params.MaxIssues > 0 && len(allSins) > params.MaxIssues {
-		allSins = allSins[:params.MaxIssues]
-	}
-
-	// Format output
-	var result string
-	result = fmt.Sprintf("Found %d issues in %d files:\n\n", len(allSins), len(files))
-
-	for _, sin := range allSins {
+	for _, sin := range sins {
 		meta := domain.SinMetaMap[sin.Type]
-		result += fmt.Sprintf("%s **%s** `%s:%d`\n", meta.Emoji, sin.Type, sin.File, sin.Line)
-		result += fmt.Sprintf("   %s\n", sin.Detail)
+		fmt.Fprintf(&sb, "%s **%s** `%s:%d`\n", meta.Emoji, sin.Type, sin.File, sin.Line)
+		fmt.Fprintf(&sb, "   %s\n", sin.Detail)
 		if len(sin.Snippet) > 0 && sin.Snippet[0] != "" {
-			result += fmt.Sprintf("   ```go\n   %s\n   ```\n", sin.Snippet[0])
+			fmt.Fprintf(&sb, "   ```go\n   %s\n   ```\n", sin.Snippet[0])
 		}
-		result += "\n"
+		sb.WriteString("\n")
 	}
-
-	s.sendToolResult(req.ID, result, false)
+	return sb.String()
 }
 
 func (s *Server) handleListSinTypes(req *Request) {
-	var result string
-	result = "# Code Issues Detected by godepvis\n\n"
+	var sb strings.Builder
+	sb.WriteString("# Code Issues Detected by godepvis\n\n")
 
 	for sinType, meta := range domain.SinMetaMap {
-		result += fmt.Sprintf("%s **%s** — %s\n", meta.Emoji, sinType, meta.Description)
+		fmt.Fprintf(&sb, "%s **%s** — %s\n", meta.Emoji, sinType, meta.Description)
 	}
 
-	s.sendToolResult(req.ID, result, false)
+	s.sendToolResult(req.ID, sb.String(), false)
 }
 
 func (s *Server) sendResult(id any, result any) {

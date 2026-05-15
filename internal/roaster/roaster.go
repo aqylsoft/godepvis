@@ -162,13 +162,30 @@ func (r *Roaster) roastAnthropic(ctx context.Context, sin domain.Sin) (string, e
 }
 
 func (r *Roaster) roastOpenAICompatible(ctx context.Context, sin domain.Sin) (string, error) {
-	apiURL := openaiAPI
-	model := openaiModel
-	if r.provider == ProviderOllama {
-		apiURL = ollamaAPI
-		model = ollamaModel
+	apiURL, model := r.getOpenAIConfig()
+	req, err := r.buildOpenAIRequest(ctx, apiURL, model, sin)
+	if err != nil {
+		return "", err
 	}
 
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	return parseOpenAIResponse(resp)
+}
+
+func (r *Roaster) getOpenAIConfig() (string, string) {
+	if r.provider == ProviderOllama {
+		return ollamaAPI, ollamaModel
+	}
+	return openaiAPI, openaiModel
+}
+
+func (r *Roaster) buildOpenAIRequest(ctx context.Context, apiURL, model string, sin domain.Sin) (*http.Request, error) {
 	body := map[string]any{
 		"model": model,
 		"messages": []map[string]string{
@@ -180,36 +197,33 @@ func (r *Roaster) roastOpenAICompatible(ctx context.Context, sin domain.Sin) (st
 
 	data, err := json.Marshal(body)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", apiURL, bytes.NewReader(data))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if r.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+r.apiKey)
 	}
+	return req, nil
+}
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
+type openAIResponse struct {
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+	Error struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
 
-	var result struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-
+func parseOpenAIResponse(resp *http.Response) (string, error) {
+	var result openAIResponse
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return "", err
 	}

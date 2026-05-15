@@ -27,8 +27,9 @@ func TestScoreStatus(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.expected, func(t *testing.T) {
-			status, _ := scoreStatus(tt.score)
+			status, color := scoreStatus(tt.score)
 			assert.Contains(t, status, tt.expected)
+			assert.NotEmpty(t, color)
 		})
 	}
 }
