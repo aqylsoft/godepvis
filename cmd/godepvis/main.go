@@ -16,109 +16,36 @@ import (
 	"github.com/aqylsoft/godepvis/internal/roaster"
 )
 
-func main() {
-	var (
-		file      = flag.String("file", "", "analyze a single file")
-		savage    = flag.Bool("savage", false, "no mercy mode")
-		gentle    = flag.Bool("gentle", false, "be a bit nicer")
-		lang      = flag.String("lang", "en", "roast language (en, ru)")
-		maxSins   = flag.Int("max", 20, "max sins to roast")
-		dryRun    = flag.Bool("dry", false, "find sins but skip LLM (free preview)")
-		provider  = flag.String("provider", "", "force provider: anthropic, openai, ollama")
-		mcpServer = flag.Bool("mcp", false, "run as MCP server for Claude Code integration")
-	)
-	flag.Parse()
+type config struct {
+	file      string
+	savage    bool
+	gentle    bool
+	lang      string
+	maxSins   int
+	dryRun    bool
+	provider  string
+	mcpServer bool
+	root      string
+}
 
-	// Run as MCP server if requested
-	if *mcpServer {
-		server := mcp.NewServer()
-		if err := server.Run(); err != nil {
-			fmt.Fprintf(os.Stderr, "MCP server error: %v\n", err)
-			os.Exit(1)
-		}
+func main() {
+	cfg := parseFlags()
+
+	if cfg.mcpServer {
+		runMCPServer()
 		return
 	}
 
-	// Auto-detect provider
-	var llmProvider roaster.Provider
-	var apiKey string
-	var providerErr error
-
-	if *provider != "" {
-		// Manual provider selection
-		llmProvider = roaster.Provider(*provider)
-		switch llmProvider {
-		case roaster.ProviderAnthropic:
-			apiKey = os.Getenv("ANTHROPIC_API_KEY")
-			if apiKey == "" {
-				providerErr = fmt.Errorf("ANTHROPIC_API_KEY not set")
-			}
-		case roaster.ProviderOpenAI:
-			apiKey = os.Getenv("OPENAI_API_KEY")
-			if apiKey == "" {
-				providerErr = fmt.Errorf("OPENAI_API_KEY not set")
-			}
-		case roaster.ProviderOllama:
-			// No key needed
-		default:
-			providerErr = fmt.Errorf("unknown provider: %s", *provider)
-		}
-	} else {
-		// Auto-detect
-		llmProvider, apiKey, providerErr = roaster.DetectProvider(
-			os.Getenv("ANTHROPIC_API_KEY"),
-			os.Getenv("OPENAI_API_KEY"),
-		)
-	}
-
-	if providerErr != nil && !*dryRun {
-		fmt.Fprintln(os.Stderr, "⚠️  No LLM provider found. Checked:")
-		fmt.Fprintln(os.Stderr, "   - ANTHROPIC_API_KEY (not set)")
-		fmt.Fprintln(os.Stderr, "   - OPENAI_API_KEY (not set)")
-		fmt.Fprintln(os.Stderr, "   - Ollama at localhost:11434 (not running)")
-		fmt.Fprintln(os.Stderr, "")
-		fmt.Fprintln(os.Stderr, "💡 Options:")
-		fmt.Fprintln(os.Stderr, "   1. Set ANTHROPIC_API_KEY or OPENAI_API_KEY")
-		fmt.Fprintln(os.Stderr, "   2. Install Ollama: curl -fsSL https://ollama.com/install.sh | sh")
-		fmt.Fprintln(os.Stderr, "      Then: ollama pull llama3.2 && ollama serve")
-		fmt.Fprintln(os.Stderr, "   3. Use --dry to preview sins without roasting")
+	provider, apiKey, err := detectProvider(cfg)
+	if err != nil && !cfg.dryRun {
+		printProviderError()
 		os.Exit(1)
 	}
 
-	level := domain.LevelNormal
-	if *savage {
-		level = domain.LevelSavage
-	} else if *gentle {
-		level = domain.LevelGentle
-	}
-
-	root := "."
-	if flag.NArg() > 0 {
-		root = flag.Arg(0)
-	}
-
-	fmt.Println("🔍 Scanning for sins...")
-
-	var files []*collector.File
-	var err error
-
-	if *file != "" {
-		content, readErr := os.ReadFile(*file)
-		if readErr != nil {
-			fmt.Fprintf(os.Stderr, "❌ Cannot read file: %v\n", readErr)
-			os.Exit(1)
-		}
-		files = []*collector.File{{
-			Path:    *file,
-			Content: content,
-			Lines:   strings.Split(string(content), "\n"),
-		}}
-	} else {
-		files, err = collector.Collect(root)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "❌ Collection error: %v\n", err)
-			os.Exit(1)
-		}
+	files, err := collectFiles(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ Collection error: %v\n", err)
+		os.Exit(1)
 	}
 
 	if len(files) == 0 {
@@ -126,9 +53,117 @@ func main() {
 		os.Exit(0)
 	}
 
-	// Analyze — deduplicate no-test sins per package dir
+	sins := analyzeFiles(files)
+	fmt.Printf("📋 Found %d sins across %d files\n", len(sins), len(files))
+
+	if len(sins) == 0 {
+		fmt.Println("\n✅ Nothing to roast. Your code is either clean or boring.")
+		os.Exit(0)
+	}
+
+	sins = prioritize(sins, cfg.maxSins)
+
+	if cfg.dryRun {
+		printDryRun(sins)
+		return
+	}
+
+	runRoaster(cfg, provider, apiKey, sins, len(files))
+}
+
+func parseFlags() config {
+	var cfg config
+	flag.StringVar(&cfg.file, "file", "", "analyze a single file")
+	flag.BoolVar(&cfg.savage, "savage", false, "no mercy mode")
+	flag.BoolVar(&cfg.gentle, "gentle", false, "be a bit nicer")
+	flag.StringVar(&cfg.lang, "lang", "en", "roast language (en, ru)")
+	flag.IntVar(&cfg.maxSins, "max", 20, "max sins to roast")
+	flag.BoolVar(&cfg.dryRun, "dry", false, "find sins but skip LLM (free preview)")
+	flag.StringVar(&cfg.provider, "provider", "", "force provider: anthropic, openai, ollama")
+	flag.BoolVar(&cfg.mcpServer, "mcp", false, "run as MCP server for Claude Code integration")
+	flag.Parse()
+
+	cfg.root = "."
+	if flag.NArg() > 0 {
+		cfg.root = flag.Arg(0)
+	}
+	return cfg
+}
+
+func runMCPServer() {
+	server := mcp.NewServer()
+	if err := server.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "MCP server error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func detectProvider(cfg config) (roaster.Provider, string, error) {
+	if cfg.provider != "" {
+		return detectManualProvider(cfg.provider)
+	}
+	return roaster.DetectProvider(
+		os.Getenv("ANTHROPIC_API_KEY"),
+		os.Getenv("OPENAI_API_KEY"),
+	)
+}
+
+func detectManualProvider(name string) (roaster.Provider, string, error) {
+	provider := roaster.Provider(name)
+	switch provider {
+	case roaster.ProviderAnthropic:
+		key := os.Getenv("ANTHROPIC_API_KEY")
+		if key == "" {
+			return "", "", fmt.Errorf("ANTHROPIC_API_KEY not set")
+		}
+		return provider, key, nil
+	case roaster.ProviderOpenAI:
+		key := os.Getenv("OPENAI_API_KEY")
+		if key == "" {
+			return "", "", fmt.Errorf("OPENAI_API_KEY not set")
+		}
+		return provider, key, nil
+	case roaster.ProviderOllama:
+		return provider, "", nil
+	default:
+		return "", "", fmt.Errorf("unknown provider: %s", name)
+	}
+}
+
+func printProviderError() {
+	fmt.Fprintln(os.Stderr, "⚠️  No LLM provider found. Checked:")
+	fmt.Fprintln(os.Stderr, "   - ANTHROPIC_API_KEY (not set)")
+	fmt.Fprintln(os.Stderr, "   - OPENAI_API_KEY (not set)")
+	fmt.Fprintln(os.Stderr, "   - Ollama at localhost:11434 (not running)")
+	fmt.Fprintln(os.Stderr, "")
+	fmt.Fprintln(os.Stderr, "💡 Options:")
+	fmt.Fprintln(os.Stderr, "   1. Set ANTHROPIC_API_KEY or OPENAI_API_KEY")
+	fmt.Fprintln(os.Stderr, "   2. Install Ollama: curl -fsSL https://ollama.com/install.sh | sh")
+	fmt.Fprintln(os.Stderr, "      Then: ollama pull llama3.2 && ollama serve")
+	fmt.Fprintln(os.Stderr, "   3. Use --dry to preview sins without roasting")
+}
+
+func collectFiles(cfg config) ([]*collector.File, error) {
+	fmt.Println("🔍 Scanning for sins...")
+
+	if cfg.file != "" {
+		content, err := os.ReadFile(cfg.file)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read file: %w", err)
+		}
+		return []*collector.File{{
+			Path:    cfg.file,
+			Content: content,
+			Lines:   strings.Split(string(content), "\n"),
+		}}, nil
+	}
+
+	return collector.Collect(cfg.root)
+}
+
+func analyzeFiles(files []*collector.File) []domain.Sin {
 	seenNoTest := map[string]bool{}
-	var allSins []domain.Sin
+	var sins []domain.Sin
 	for _, f := range files {
 		for _, s := range analyzer.Analyze(f) {
 			if s.Type == domain.SinNoTests {
@@ -137,40 +172,40 @@ func main() {
 				}
 				seenNoTest[s.File] = true
 			}
-			allSins = append(allSins, s)
+			sins = append(sins, s)
 		}
 	}
+	return sins
+}
 
-	fmt.Printf("📋 Found %d sins across %d files\n", len(allSins), len(files))
+func printDryRun(sins []domain.Sin) {
+	fmt.Println("\n--- DRY RUN ---")
+	for _, s := range sins {
+		fmt.Println(s.String())
+	}
+}
 
-	if len(allSins) == 0 {
-		fmt.Println("\n✅ Nothing to roast. Your code is either clean or boring.")
-		os.Exit(0)
+func runRoaster(cfg config, provider roaster.Provider, apiKey string, sins []domain.Sin, fileCount int) {
+	level := domain.LevelNormal
+	if cfg.savage {
+		level = domain.LevelSavage
+	} else if cfg.gentle {
+		level = domain.LevelGentle
 	}
 
-	allSins = prioritize(allSins, *maxSins)
+	fmt.Printf("🔥 Roasting %d sins with %s...\n", len(sins), provider)
 
-	if *dryRun {
-		fmt.Println("\n--- DRY RUN ---")
-		for _, s := range allSins {
-			fmt.Println(s.String())
-		}
-		return
-	}
-
-	fmt.Printf("🔥 Roasting %d sins with %s...\n", len(allSins), llmProvider)
-
-	r := roaster.New(llmProvider, apiKey, level, *lang)
-	roasts, err := r.RoastAll(context.Background(), allSins)
+	r := roaster.New(provider, apiKey, level, cfg.lang)
+	roasts, err := r.RoastAll(context.Background(), sins)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "❌ Roaster error: %v\n", err)
 		os.Exit(1)
 	}
 
-	formatter.Print(roasts, len(files))
+	formatter.Print(roasts, fileCount)
 }
 
-func prioritize(sins []domain.Sin, max int) []domain.Sin {
+func prioritize(sins []domain.Sin, maxCount int) []domain.Sin {
 	priority := map[domain.SinType]int{
 		domain.SinHardcodedSecret: 0,
 		domain.SinPanicInLib:      1,
@@ -190,8 +225,8 @@ func prioritize(sins []domain.Sin, max int) []domain.Sin {
 		}
 		return sins[i].File < sins[j].File
 	})
-	if len(sins) > max {
-		return sins[:max]
+	if len(sins) > maxCount {
+		return sins[:maxCount]
 	}
 	return sins
 }

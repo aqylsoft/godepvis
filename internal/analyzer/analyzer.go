@@ -14,7 +14,6 @@ import (
 )
 
 func Analyze(f *collector.File) []domain.Sin {
-	// Skip generated code entirely
 	if isGenerated(f.Content) {
 		return nil
 	}
@@ -22,403 +21,561 @@ func Analyze(f *collector.File) []domain.Sin {
 	isTest := strings.HasSuffix(f.Path, "_test.go")
 
 	var sins []domain.Sin
-	fileSins := analyzeFile(f, isTest)
-	sins = append(sins, fileSins...)
+	sins = append(sins, analyzeFile(f, isTest)...)
 	sins = append(sins, checkNoTestFile(f)...)
 	return sins
 }
 
-// isGenerated checks if file is auto-generated code
 func isGenerated(content []byte) bool {
-	// Check first 500 bytes for generation markers
-	headerLen := 500
-	if len(content) < headerLen {
-		headerLen = len(content)
-	}
+	headerLen := min(500, len(content))
 	header := string(content[:headerLen])
 	return strings.Contains(header, "Code generated") ||
 		strings.Contains(header, "DO NOT EDIT")
 }
 
+type fileContext struct {
+	file      *collector.File
+	fset      *token.FileSet
+	isMain    bool
+	isTest    bool
+	rangeVars map[string]bool
+	loopDepth int
+	currFunc  *ast.FuncDecl
+}
+
 func analyzeFile(f *collector.File, isTest bool) []domain.Sin {
-	var sins []domain.Sin
 	fset := token.NewFileSet()
 	node, err := parser.ParseFile(fset, f.Path, f.Content, parser.ParseComments)
 	if err != nil {
 		return nil
 	}
-	isMain := node.Name.Name == "main"
 
-	// Track range variables for range_pointer check
-	rangeVars := make(map[string]bool)
-
-	// Check top-level declarations
-	for _, decl := range node.Decls {
-		switch d := decl.(type) {
-		case *ast.GenDecl:
-			// Skip global var check in main package (it's common there)
-			if d.Tok == token.VAR && !isMain {
-				for _, spec := range d.Specs {
-					if vs, ok := spec.(*ast.ValueSpec); ok {
-						for _, name := range vs.Names {
-							// Skip: _, sentinel errors (ErrXxx), and common patterns
-							if name.Name == "_" ||
-								strings.HasPrefix(name.Name, "Err") ||
-								strings.HasPrefix(name.Name, "err") {
-								continue
-							}
-							line := fset.Position(d.Pos()).Line
-							sins = append(sins, domain.Sin{
-								Type:    domain.SinGlobalVar,
-								File:    f.Path,
-								Line:    line,
-								Detail:  fmt.Sprintf("global var %s", name.Name),
-								Snippet: strings.Split(extractLines(f.Lines, line, 3), "\n"),
-							})
-						}
-					}
-				}
-			}
-			// Check for god struct and god interface
-			for _, spec := range d.Specs {
-				if ts, ok := spec.(*ast.TypeSpec); ok {
-					switch t := ts.Type.(type) {
-					case *ast.StructType:
-						if t.Fields != nil && len(t.Fields.List) > 15 {
-							line := fset.Position(ts.Pos()).Line
-							sins = append(sins, domain.Sin{
-								Type:    domain.SinGodStruct,
-								File:    f.Path,
-								Line:    line,
-								Detail:  fmt.Sprintf("struct %s has %d fields", ts.Name.Name, len(t.Fields.List)),
-								Snippet: strings.Split(extractLines(f.Lines, line, 5), "\n"),
-							})
-						}
-					case *ast.InterfaceType:
-						if t.Methods != nil && len(t.Methods.List) > 5 {
-							line := fset.Position(ts.Pos()).Line
-							sins = append(sins, domain.Sin{
-								Type:    domain.SinGodInterface,
-								File:    f.Path,
-								Line:    line,
-								Detail:  fmt.Sprintf("interface %s has %d methods", ts.Name.Name, len(t.Methods.List)),
-								Snippet: strings.Split(extractLines(f.Lines, line, 5), "\n"),
-							})
-						}
-					}
-				}
-			}
-		}
+	ctx := &fileContext{
+		file:      f,
+		fset:      fset,
+		isMain:    node.Name.Name == "main",
+		isTest:    isTest,
+		rangeVars: make(map[string]bool),
 	}
 
-	var currentFunc *ast.FuncDecl
-	var loopDepth int
-
-	ast.Inspect(node, func(n ast.Node) bool {
-		if n == nil {
-			// Exiting a node
-			return true
-		}
-
-		switch v := n.(type) {
-		case *ast.FuncDecl:
-			currentFunc = v
-			if v.Body == nil {
-				return true
-			}
-
-			// Check init function (skip in main package - it's common there)
-			if v.Name.Name == "init" && !isTest && !isMain {
-				line := fset.Position(v.Pos()).Line
-				sins = append(sins, domain.Sin{
-					Type:    domain.SinInitFunction,
-					File:    f.Path,
-					Line:    line,
-					Detail:  "init() function found",
-					Snippet: strings.Split(extractLines(f.Lines, line, 5), "\n"),
-				})
-			}
-
-			// Check too many params (skip constructors New*)
-			if v.Type.Params != nil && !strings.HasPrefix(v.Name.Name, "New") {
-				paramCount := 0
-				for _, field := range v.Type.Params.List {
-					if len(field.Names) == 0 {
-						paramCount++
-					} else {
-						paramCount += len(field.Names)
-					}
-				}
-				if paramCount > 7 {
-					line := fset.Position(v.Pos()).Line
-					sins = append(sins, domain.Sin{
-						Type:    domain.SinTooManyParams,
-						File:    f.Path,
-						Line:    line,
-						Detail:  fmt.Sprintf("func %s has %d parameters", v.Name.Name, paramCount),
-						Snippet: strings.Split(extractLines(f.Lines, line, 3), "\n"),
-					})
-				}
-			}
-
-			start := fset.Position(v.Body.Lbrace).Line
-			end := fset.Position(v.Body.Rbrace).Line
-			length := end - start
-
-			if isMain && v.Name.Name == "main" && length > 80 {
-				sins = append(sins, domain.Sin{
-					Type:    domain.SinHugeMain,
-					File:    f.Path,
-					Line:    start,
-					Detail:  fmt.Sprintf("%d lines crammed into main()", length),
-					Snippet: strings.Split(extractLines(f.Lines, start, 5), "\n"),
-				})
-				return true
-			}
-			if length > 50 {
-				sins = append(sins, domain.Sin{
-					Type:    domain.SinHugeFunction,
-					File:    f.Path,
-					Line:    start,
-					Detail:  fmt.Sprintf("func %s is %d lines long", v.Name.Name, length),
-					Snippet: strings.Split(extractLines(f.Lines, start, 5), "\n"),
-				})
-			}
-			if depth := maxNestingDepth(v.Body); depth > 4 {
-				sins = append(sins, domain.Sin{
-					Type:    domain.SinDeepNesting,
-					File:    f.Path,
-					Line:    fset.Position(v.Pos()).Line,
-					Detail:  fmt.Sprintf("func %s has nesting depth of %d", v.Name.Name, depth),
-					Snippet: strings.Split(extractLines(f.Lines, fset.Position(v.Pos()).Line, 5), "\n"),
-				})
-			}
-
-			// Check for naked returns in long functions
-			if length > 5 && v.Type.Results != nil && len(v.Type.Results.List) > 0 {
-				ast.Inspect(v.Body, func(inner ast.Node) bool {
-					if ret, ok := inner.(*ast.ReturnStmt); ok && len(ret.Results) == 0 {
-						line := fset.Position(ret.Pos()).Line
-						sins = append(sins, domain.Sin{
-							Type:    domain.SinNakedReturn,
-							File:    f.Path,
-							Line:    line,
-							Detail:  fmt.Sprintf("naked return in func %s (%d lines)", v.Name.Name, length),
-							Snippet: strings.Split(extractLines(f.Lines, line, 3), "\n"),
-						})
-					}
-					return true
-				})
-			}
-
-		case *ast.RangeStmt:
-			loopDepth++
-			defer func() { loopDepth-- }()
-			// Track range variables
-			if v.Key != nil {
-				if ident, ok := v.Key.(*ast.Ident); ok && ident.Name != "_" {
-					rangeVars[ident.Name] = true
-					defer delete(rangeVars, ident.Name)
-				}
-			}
-			if v.Value != nil {
-				if ident, ok := v.Value.(*ast.Ident); ok && ident.Name != "_" {
-					rangeVars[ident.Name] = true
-					defer delete(rangeVars, ident.Name)
-				}
-			}
-
-		case *ast.ForStmt:
-			loopDepth++
-			defer func() { loopDepth-- }()
-
-		case *ast.DeferStmt:
-			if loopDepth > 0 {
-				line := fset.Position(v.Pos()).Line
-				sins = append(sins, domain.Sin{
-					Type:    domain.SinDeferInLoop,
-					File:    f.Path,
-					Line:    line,
-					Detail:  "defer inside loop",
-					Snippet: strings.Split(extractLines(f.Lines, line, 3), "\n"),
-				})
-			}
-
-		case *ast.UnaryExpr:
-			// Check for pointer to range variable
-			if v.Op == token.AND {
-				if ident, ok := v.X.(*ast.Ident); ok {
-					if rangeVars[ident.Name] {
-						line := fset.Position(v.Pos()).Line
-						sins = append(sins, domain.Sin{
-							Type:    domain.SinRangePointer,
-							File:    f.Path,
-							Line:    line,
-							Detail:  fmt.Sprintf("pointer to range variable %s", ident.Name),
-							Snippet: strings.Split(extractLines(f.Lines, line, 3), "\n"),
-						})
-					}
-				}
-			}
-
-		case *ast.AssignStmt:
-			// Check for ignored error
-			if len(v.Lhs) == 2 {
-				if ident, ok := v.Lhs[1].(*ast.Ident); ok && ident.Name == "_" {
-					if isCallExpr(v.Rhs) {
-						line := fset.Position(v.Pos()).Line
-						sins = append(sins, domain.Sin{
-							Type:    domain.SinIgnoredError,
-							File:    f.Path,
-							Line:    line,
-							Detail:  "error silently discarded with _",
-							Snippet: strings.Split(extractLines(f.Lines, line, 3), "\n"),
-						})
-					}
-				}
-			}
-
-		case *ast.BinaryExpr:
-			// Check for time.Time comparison with ==
-			if v.Op == token.EQL || v.Op == token.NEQ {
-				if isTimeExpr(v.X) || isTimeExpr(v.Y) {
-					line := fset.Position(v.Pos()).Line
-					sins = append(sins, domain.Sin{
-						Type:    domain.SinTimeEqual,
-						File:    f.Path,
-						Line:    line,
-						Detail:  "time.Time compared with == (use .Equal())",
-						Snippet: strings.Split(extractLines(f.Lines, line, 3), "\n"),
-					})
-				}
-			}
-
-		case *ast.CallExpr:
-			// Skip panic check in test files and main packages
-			if !isMain && !isTest {
-				if ident, ok := v.Fun.(*ast.Ident); ok && ident.Name == "panic" {
-					line := fset.Position(v.Pos()).Line
-					sins = append(sins, domain.Sin{
-						Type:    domain.SinPanicInLib,
-						File:    f.Path,
-						Line:    line,
-						Detail:  "panic() in library code",
-						Snippet: strings.Split(extractLines(f.Lines, line, 3), "\n"),
-					})
-				}
-			}
-
-			// Check for exec.Command
-			if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
-				if pkg, ok := sel.X.(*ast.Ident); ok {
-					if pkg.Name == "exec" && sel.Sel.Name == "Command" {
-						// Check if first argument is not a string literal
-						if len(v.Args) > 0 {
-							if _, isLit := v.Args[0].(*ast.BasicLit); !isLit {
-								line := fset.Position(v.Pos()).Line
-								sins = append(sins, domain.Sin{
-									Type:    domain.SinExecCommand,
-									File:    f.Path,
-									Line:    line,
-									Detail:  "exec.Command with variable argument",
-									Snippet: strings.Split(extractLines(f.Lines, line, 3), "\n"),
-								})
-							}
-						}
-					}
-				}
-			}
-
-			// Check for context.Background() in non-main, non-init, non-test
-			if !isMain && !isTest && currentFunc != nil && currentFunc.Name.Name != "init" {
-				if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
-					if pkg, ok := sel.X.(*ast.Ident); ok {
-						if pkg.Name == "context" && (sel.Sel.Name == "Background" || sel.Sel.Name == "TODO") {
-							// Check if function has context parameter
-							if currentFunc.Type.Params != nil {
-								hasCtx := false
-								for _, field := range currentFunc.Type.Params.List {
-									if sel, ok := field.Type.(*ast.SelectorExpr); ok {
-										if pkg, ok := sel.X.(*ast.Ident); ok {
-											if pkg.Name == "context" && sel.Sel.Name == "Context" {
-												hasCtx = true
-												break
-											}
-										}
-									}
-								}
-								if hasCtx {
-									line := fset.Position(v.Pos()).Line
-									sins = append(sins, domain.Sin{
-										Type:    domain.SinContextBackground,
-										File:    f.Path,
-										Line:    line,
-										Detail:  fmt.Sprintf("context.%s() used when ctx parameter available", sel.Sel.Name),
-										Snippet: strings.Split(extractLines(f.Lines, line, 3), "\n"),
-									})
-								}
-							}
-						}
-					}
-				}
-			}
-
-		case *ast.CompositeLit:
-			// Check for http.Client{} without Timeout
-			if sel, ok := v.Type.(*ast.SelectorExpr); ok {
-				if pkg, ok := sel.X.(*ast.Ident); ok {
-					if pkg.Name == "http" && sel.Sel.Name == "Client" {
-						hasTimeout := false
-						for _, elt := range v.Elts {
-							if kv, ok := elt.(*ast.KeyValueExpr); ok {
-								if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Timeout" {
-									hasTimeout = true
-									break
-								}
-							}
-						}
-						if !hasTimeout {
-							line := fset.Position(v.Pos()).Line
-							sins = append(sins, domain.Sin{
-								Type:    domain.SinHTTPNoTimeout,
-								File:    f.Path,
-								Line:    line,
-								Detail:  "http.Client without Timeout",
-								Snippet: strings.Split(extractLines(f.Lines, line, 3), "\n"),
-							})
-						}
-					}
-
-					// Check for tls.Config with InsecureSkipVerify
-					if pkg.Name == "tls" && sel.Sel.Name == "Config" {
-						for _, elt := range v.Elts {
-							if kv, ok := elt.(*ast.KeyValueExpr); ok {
-								if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "InsecureSkipVerify" {
-									if lit, ok := kv.Value.(*ast.Ident); ok && lit.Name == "true" {
-										line := fset.Position(v.Pos()).Line
-										sins = append(sins, domain.Sin{
-											Type:    domain.SinTLSInsecure,
-											File:    f.Path,
-											Line:    line,
-											Detail:  "TLS InsecureSkipVerify is true",
-											Snippet: strings.Split(extractLines(f.Lines, line, 3), "\n"),
-										})
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		return true
-	})
-
+	var sins []domain.Sin
+	sins = append(sins, checkDeclarations(ctx, node.Decls)...)
+	sins = append(sins, walkAST(ctx, node)...)
 	sins = append(sins, regexpChecks(f, isTest)...)
 	return sins
 }
 
-// isTimeExpr checks if expression looks like time.Time
+func checkDeclarations(ctx *fileContext, decls []ast.Decl) []domain.Sin {
+	var sins []domain.Sin
+	for _, decl := range decls {
+		genDecl, ok := decl.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+
+		if genDecl.Tok == token.VAR && !ctx.isMain {
+			sins = append(sins, checkGlobalVars(ctx, genDecl)...)
+		}
+
+		sins = append(sins, checkTypeDecls(ctx, genDecl)...)
+	}
+	return sins
+}
+
+func checkGlobalVars(ctx *fileContext, decl *ast.GenDecl) []domain.Sin {
+	var sins []domain.Sin
+	for _, spec := range decl.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		for _, name := range vs.Names {
+			if name.Name == "_" ||
+				strings.HasPrefix(name.Name, "Err") ||
+				strings.HasPrefix(name.Name, "err") {
+				continue
+			}
+			line := ctx.fset.Position(decl.Pos()).Line
+			sins = append(sins, domain.Sin{
+				Type:    domain.SinGlobalVar,
+				File:    ctx.file.Path,
+				Line:    line,
+				Detail:  fmt.Sprintf("global var %s", name.Name),
+				Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+			})
+		}
+	}
+	return sins
+}
+
+func checkTypeDecls(ctx *fileContext, decl *ast.GenDecl) []domain.Sin {
+	var sins []domain.Sin
+	for _, spec := range decl.Specs {
+		ts, ok := spec.(*ast.TypeSpec)
+		if !ok {
+			continue
+		}
+		switch t := ts.Type.(type) {
+		case *ast.StructType:
+			if t.Fields != nil && len(t.Fields.List) > 15 {
+				line := ctx.fset.Position(ts.Pos()).Line
+				sins = append(sins, domain.Sin{
+					Type:    domain.SinGodStruct,
+					File:    ctx.file.Path,
+					Line:    line,
+					Detail:  fmt.Sprintf("struct %s has %d fields", ts.Name.Name, len(t.Fields.List)),
+					Snippet: strings.Split(extractLines(ctx.file.Lines, line, 5), "\n"),
+				})
+			}
+		case *ast.InterfaceType:
+			if t.Methods != nil && len(t.Methods.List) > 5 {
+				line := ctx.fset.Position(ts.Pos()).Line
+				sins = append(sins, domain.Sin{
+					Type:    domain.SinGodInterface,
+					File:    ctx.file.Path,
+					Line:    line,
+					Detail:  fmt.Sprintf("interface %s has %d methods", ts.Name.Name, len(t.Methods.List)),
+					Snippet: strings.Split(extractLines(ctx.file.Lines, line, 5), "\n"),
+				})
+			}
+		}
+	}
+	return sins
+}
+
+func walkAST(ctx *fileContext, node *ast.File) []domain.Sin {
+	var sins []domain.Sin
+
+	for _, decl := range node.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		ctx.currFunc = fn
+		sins = append(sins, checkFuncDecl(ctx, fn)...)
+		sins = append(sins, walkFuncBody(ctx, fn.Body)...)
+	}
+
+	return sins
+}
+
+func walkFuncBody(ctx *fileContext, body *ast.BlockStmt) []domain.Sin {
+	var sins []domain.Sin
+
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			return true
+		}
+
+		switch v := n.(type) {
+		case *ast.RangeStmt:
+			sins = append(sins, walkLoopBody(ctx, v.Body, v)...)
+			return false
+
+		case *ast.ForStmt:
+			sins = append(sins, walkLoopBody(ctx, v.Body, nil)...)
+			return false
+
+		case *ast.UnaryExpr:
+			sins = append(sins, checkRangePointer(ctx, v)...)
+
+		case *ast.AssignStmt:
+			sins = append(sins, checkIgnoredError(ctx, v)...)
+
+		case *ast.BinaryExpr:
+			sins = append(sins, checkTimeComparison(ctx, v)...)
+
+		case *ast.CallExpr:
+			sins = append(sins, checkCallExpr(ctx, v)...)
+
+		case *ast.CompositeLit:
+			sins = append(sins, checkCompositeLit(ctx, v)...)
+		}
+		return true
+	})
+
+	return sins
+}
+
+func walkLoopBody(ctx *fileContext, body *ast.BlockStmt, rangeStmt *ast.RangeStmt) []domain.Sin {
+	var sins []domain.Sin
+
+	if rangeStmt != nil {
+		if rangeStmt.Key != nil {
+			if ident, ok := rangeStmt.Key.(*ast.Ident); ok && ident.Name != "_" {
+				ctx.rangeVars[ident.Name] = true
+				defer delete(ctx.rangeVars, ident.Name)
+			}
+		}
+		if rangeStmt.Value != nil {
+			if ident, ok := rangeStmt.Value.(*ast.Ident); ok && ident.Name != "_" {
+				ctx.rangeVars[ident.Name] = true
+				defer delete(ctx.rangeVars, ident.Name)
+			}
+		}
+	}
+
+	ctx.loopDepth++
+	defer func() { ctx.loopDepth-- }()
+
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			return true
+		}
+
+		switch v := n.(type) {
+		case *ast.RangeStmt:
+			sins = append(sins, walkLoopBody(ctx, v.Body, v)...)
+			return false
+
+		case *ast.ForStmt:
+			sins = append(sins, walkLoopBody(ctx, v.Body, nil)...)
+			return false
+
+		case *ast.DeferStmt:
+			sins = append(sins, checkDeferInLoop(ctx, v)...)
+
+		case *ast.UnaryExpr:
+			sins = append(sins, checkRangePointer(ctx, v)...)
+
+		case *ast.AssignStmt:
+			sins = append(sins, checkIgnoredError(ctx, v)...)
+
+		case *ast.BinaryExpr:
+			sins = append(sins, checkTimeComparison(ctx, v)...)
+
+		case *ast.CallExpr:
+			sins = append(sins, checkCallExpr(ctx, v)...)
+
+		case *ast.CompositeLit:
+			sins = append(sins, checkCompositeLit(ctx, v)...)
+		}
+		return true
+	})
+
+	return sins
+}
+
+func checkFuncDecl(ctx *fileContext, fn *ast.FuncDecl) []domain.Sin {
+	if fn.Body == nil {
+		return nil
+	}
+
+	var sins []domain.Sin
+
+	if fn.Name.Name == "init" && !ctx.isTest && !ctx.isMain {
+		line := ctx.fset.Position(fn.Pos()).Line
+		sins = append(sins, domain.Sin{
+			Type:    domain.SinInitFunction,
+			File:    ctx.file.Path,
+			Line:    line,
+			Detail:  "init() function found",
+			Snippet: strings.Split(extractLines(ctx.file.Lines, line, 5), "\n"),
+		})
+	}
+
+	if fn.Type.Params != nil && !strings.HasPrefix(fn.Name.Name, "New") {
+		paramCount := countParams(fn.Type.Params)
+		if paramCount > 7 {
+			line := ctx.fset.Position(fn.Pos()).Line
+			sins = append(sins, domain.Sin{
+				Type:    domain.SinTooManyParams,
+				File:    ctx.file.Path,
+				Line:    line,
+				Detail:  fmt.Sprintf("func %s has %d parameters", fn.Name.Name, paramCount),
+				Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+			})
+		}
+	}
+
+	start := ctx.fset.Position(fn.Body.Lbrace).Line
+	end := ctx.fset.Position(fn.Body.Rbrace).Line
+	length := end - start
+
+	if ctx.isMain && fn.Name.Name == "main" && length > 80 {
+		sins = append(sins, domain.Sin{
+			Type:    domain.SinHugeMain,
+			File:    ctx.file.Path,
+			Line:    start,
+			Detail:  fmt.Sprintf("%d lines crammed into main()", length),
+			Snippet: strings.Split(extractLines(ctx.file.Lines, start, 5), "\n"),
+		})
+	} else if length > 50 {
+		sins = append(sins, domain.Sin{
+			Type:    domain.SinHugeFunction,
+			File:    ctx.file.Path,
+			Line:    start,
+			Detail:  fmt.Sprintf("func %s is %d lines long", fn.Name.Name, length),
+			Snippet: strings.Split(extractLines(ctx.file.Lines, start, 5), "\n"),
+		})
+	}
+
+	if depth := maxNestingDepth(fn.Body); depth > 4 {
+		sins = append(sins, domain.Sin{
+			Type:    domain.SinDeepNesting,
+			File:    ctx.file.Path,
+			Line:    ctx.fset.Position(fn.Pos()).Line,
+			Detail:  fmt.Sprintf("func %s has nesting depth of %d", fn.Name.Name, depth),
+			Snippet: strings.Split(extractLines(ctx.file.Lines, ctx.fset.Position(fn.Pos()).Line, 5), "\n"),
+		})
+	}
+
+	if length > 5 && fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+		sins = append(sins, checkNakedReturns(ctx, fn, length)...)
+	}
+
+	return sins
+}
+
+func countParams(params *ast.FieldList) int {
+	count := 0
+	for _, field := range params.List {
+		if len(field.Names) == 0 {
+			count++
+		} else {
+			count += len(field.Names)
+		}
+	}
+	return count
+}
+
+func checkNakedReturns(ctx *fileContext, fn *ast.FuncDecl, length int) []domain.Sin {
+	var sins []domain.Sin
+	ast.Inspect(fn.Body, func(inner ast.Node) bool {
+		ret, ok := inner.(*ast.ReturnStmt)
+		if !ok || len(ret.Results) != 0 {
+			return true
+		}
+		line := ctx.fset.Position(ret.Pos()).Line
+		sins = append(sins, domain.Sin{
+			Type:    domain.SinNakedReturn,
+			File:    ctx.file.Path,
+			Line:    line,
+			Detail:  fmt.Sprintf("naked return in func %s (%d lines)", fn.Name.Name, length),
+			Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+		})
+		return true
+	})
+	return sins
+}
+
+func checkDeferInLoop(ctx *fileContext, ds *ast.DeferStmt) []domain.Sin {
+	line := ctx.fset.Position(ds.Pos()).Line
+	return []domain.Sin{{
+		Type:    domain.SinDeferInLoop,
+		File:    ctx.file.Path,
+		Line:    line,
+		Detail:  "defer inside loop",
+		Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+	}}
+}
+
+func checkRangePointer(ctx *fileContext, ue *ast.UnaryExpr) []domain.Sin {
+	if ue.Op != token.AND {
+		return nil
+	}
+	ident, ok := ue.X.(*ast.Ident)
+	if !ok || !ctx.rangeVars[ident.Name] {
+		return nil
+	}
+	line := ctx.fset.Position(ue.Pos()).Line
+	return []domain.Sin{{
+		Type:    domain.SinRangePointer,
+		File:    ctx.file.Path,
+		Line:    line,
+		Detail:  fmt.Sprintf("pointer to range variable %s", ident.Name),
+		Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+	}}
+}
+
+func checkIgnoredError(ctx *fileContext, as *ast.AssignStmt) []domain.Sin {
+	if len(as.Lhs) != 2 {
+		return nil
+	}
+	ident, ok := as.Lhs[1].(*ast.Ident)
+	if !ok || ident.Name != "_" {
+		return nil
+	}
+	if !containsCallExpr(as.Rhs) {
+		return nil
+	}
+	line := ctx.fset.Position(as.Pos()).Line
+	return []domain.Sin{{
+		Type:    domain.SinIgnoredError,
+		File:    ctx.file.Path,
+		Line:    line,
+		Detail:  "error silently discarded with _",
+		Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+	}}
+}
+
+func checkTimeComparison(ctx *fileContext, be *ast.BinaryExpr) []domain.Sin {
+	if be.Op != token.EQL && be.Op != token.NEQ {
+		return nil
+	}
+	if !isTimeExpr(be.X) && !isTimeExpr(be.Y) {
+		return nil
+	}
+	line := ctx.fset.Position(be.Pos()).Line
+	return []domain.Sin{{
+		Type:    domain.SinTimeEqual,
+		File:    ctx.file.Path,
+		Line:    line,
+		Detail:  "time.Time compared with == (use .Equal())",
+		Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+	}}
+}
+
+func checkCallExpr(ctx *fileContext, ce *ast.CallExpr) []domain.Sin {
+	var sins []domain.Sin
+
+	if !ctx.isMain && !ctx.isTest {
+		if ident, ok := ce.Fun.(*ast.Ident); ok && ident.Name == "panic" {
+			line := ctx.fset.Position(ce.Pos()).Line
+			sins = append(sins, domain.Sin{
+				Type:    domain.SinPanicInLib,
+				File:    ctx.file.Path,
+				Line:    line,
+				Detail:  "panic() in library code",
+				Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+			})
+		}
+	}
+
+	sel, ok := ce.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return sins
+	}
+
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return sins
+	}
+
+	if pkg.Name == "exec" && sel.Sel.Name == "Command" && len(ce.Args) > 0 {
+		if _, isLit := ce.Args[0].(*ast.BasicLit); !isLit {
+			line := ctx.fset.Position(ce.Pos()).Line
+			sins = append(sins, domain.Sin{
+				Type:    domain.SinExecCommand,
+				File:    ctx.file.Path,
+				Line:    line,
+				Detail:  "exec.Command with variable argument",
+				Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+			})
+		}
+	}
+
+	if !ctx.isMain && !ctx.isTest && ctx.currFunc != nil && ctx.currFunc.Name.Name != "init" {
+		if pkg.Name == "context" && (sel.Sel.Name == "Background" || sel.Sel.Name == "TODO") {
+			if hasContextParam(ctx.currFunc) {
+				line := ctx.fset.Position(ce.Pos()).Line
+				sins = append(sins, domain.Sin{
+					Type:    domain.SinContextBackground,
+					File:    ctx.file.Path,
+					Line:    line,
+					Detail:  fmt.Sprintf("context.%s() used when ctx parameter available", sel.Sel.Name),
+					Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+				})
+			}
+		}
+	}
+
+	return sins
+}
+
+func hasContextParam(fn *ast.FuncDecl) bool {
+	if fn.Type.Params == nil {
+		return false
+	}
+	for _, field := range fn.Type.Params.List {
+		sel, ok := field.Type.(*ast.SelectorExpr)
+		if !ok {
+			continue
+		}
+		pkg, ok := sel.X.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if pkg.Name == "context" && sel.Sel.Name == "Context" {
+			return true
+		}
+	}
+	return false
+}
+
+func checkCompositeLit(ctx *fileContext, cl *ast.CompositeLit) []domain.Sin {
+	sel, ok := cl.Type.(*ast.SelectorExpr)
+	if !ok {
+		return nil
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+
+	var sins []domain.Sin
+
+	if pkg.Name == "http" && sel.Sel.Name == "Client" {
+		if !hasField(cl.Elts, "Timeout") {
+			line := ctx.fset.Position(cl.Pos()).Line
+			sins = append(sins, domain.Sin{
+				Type:    domain.SinHTTPNoTimeout,
+				File:    ctx.file.Path,
+				Line:    line,
+				Detail:  "http.Client without Timeout",
+				Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+			})
+		}
+	}
+
+	if pkg.Name == "tls" && sel.Sel.Name == "Config" {
+		if hasInsecureSkipVerify(cl.Elts) {
+			line := ctx.fset.Position(cl.Pos()).Line
+			sins = append(sins, domain.Sin{
+				Type:    domain.SinTLSInsecure,
+				File:    ctx.file.Path,
+				Line:    line,
+				Detail:  "TLS InsecureSkipVerify is true",
+				Snippet: strings.Split(extractLines(ctx.file.Lines, line, 3), "\n"),
+			})
+		}
+	}
+
+	return sins
+}
+
+func hasField(elts []ast.Expr, name string) bool {
+	for _, elt := range elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		key, ok := kv.Key.(*ast.Ident)
+		if ok && key.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func hasInsecureSkipVerify(elts []ast.Expr) bool {
+	for _, elt := range elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		key, ok := kv.Key.(*ast.Ident)
+		if !ok || key.Name != "InsecureSkipVerify" {
+			continue
+		}
+		lit, ok := kv.Value.(*ast.Ident)
+		if ok && lit.Name == "true" {
+			return true
+		}
+	}
+	return false
+}
+
 func isTimeExpr(expr ast.Expr) bool {
 	switch e := expr.(type) {
 	case *ast.SelectorExpr:
@@ -428,9 +585,7 @@ func isTimeExpr(expr ast.Expr) bool {
 	case *ast.CallExpr:
 		if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
 			if pkg, ok := sel.X.(*ast.Ident); ok {
-				if pkg.Name == "time" {
-					return true
-				}
+				return pkg.Name == "time"
 			}
 		}
 	}
@@ -453,7 +608,6 @@ func regexpChecks(f *collector.File, isTest bool) []domain.Sin {
 		lineNum := i + 1
 		trimmed := strings.TrimSpace(line)
 
-		// Track if we're in a loop (simple heuristic)
 		if strings.HasPrefix(trimmed, "for ") || strings.Contains(trimmed, "range ") {
 			inLoop = true
 		}
@@ -461,7 +615,6 @@ func regexpChecks(f *collector.File, isTest bool) []domain.Sin {
 			inLoop = false
 		}
 
-		// Skip hardcoded secret check in test files
 		if !isTest && reSecret.MatchString(line) {
 			sins = append(sins, domain.Sin{
 				Type:    domain.SinHardcodedSecret,
@@ -489,7 +642,6 @@ func regexpChecks(f *collector.File, isTest bool) []domain.Sin {
 				Snippet: strings.Split(extractLines(f.Lines, lineNum, 3), "\n"),
 			})
 		}
-		// SQL string concatenation
 		if !isTest && reSQLConcat.MatchString(line) {
 			sins = append(sins, domain.Sin{
 				Type:    domain.SinSQLConcat,
@@ -499,7 +651,6 @@ func regexpChecks(f *collector.File, isTest bool) []domain.Sin {
 				Snippet: strings.Split(extractLines(f.Lines, lineNum, 3), "\n"),
 			})
 		}
-		// String concatenation in loop
 		if inLoop && reStringConcat.MatchString(line) && !strings.Contains(line, "//") {
 			sins = append(sins, domain.Sin{
 				Type:    domain.SinStringConcatLoop,
@@ -518,7 +669,10 @@ func checkNoTestFile(f *collector.File) []domain.Sin {
 		return nil
 	}
 	dir := filepath.Dir(f.Path)
-	matches, _ := filepath.Glob(filepath.Join(dir, "*_test.go"))
+	matches, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
+	if err != nil {
+		return nil
+	}
 	if len(matches) == 0 {
 		return []domain.Sin{{
 			Type:   domain.SinNoTests,
@@ -531,23 +685,17 @@ func checkNoTestFile(f *collector.File) []domain.Sin {
 }
 
 func extractLines(lines []string, lineNum, count int) string {
-	start := lineNum - 1
-	if start < 0 {
-		start = 0
-	}
-	end := start + count
-	if end > len(lines) {
-		end = len(lines)
-	}
+	start := max(lineNum-1, 0)
+	end := min(start+count, len(lines))
 	return strings.Join(lines[start:end], "\n")
 }
 
 func maxNestingDepth(node ast.Node) int {
-	max := 0
+	maxDepth := 0
 	var walk func(ast.Node, int)
 	walk = func(n ast.Node, depth int) {
-		if depth > max {
-			max = depth
+		if depth > maxDepth {
+			maxDepth = depth
 		}
 		ast.Inspect(n, func(child ast.Node) bool {
 			if child == n {
@@ -563,10 +711,10 @@ func maxNestingDepth(node ast.Node) int {
 		})
 	}
 	walk(node, 0)
-	return max
+	return maxDepth
 }
 
-func isCallExpr(exprs []ast.Expr) bool {
+func containsCallExpr(exprs []ast.Expr) bool {
 	for _, e := range exprs {
 		if _, ok := e.(*ast.CallExpr); ok {
 			return true
@@ -587,10 +735,10 @@ func TopOffender(sins []domain.Sin) string {
 	for _, s := range sins {
 		count[s.File]++
 	}
-	top, max := "", 0
+	top, maxCount := "", 0
 	for f, c := range count {
-		if c > max {
-			max = c
+		if c > maxCount {
+			maxCount = c
 			top = f
 		}
 	}
@@ -603,10 +751,10 @@ func MostCommonSin(sins []domain.Sin) domain.SinType {
 		count[s.Type]++
 	}
 	var top domain.SinType
-	max := 0
+	maxCount := 0
 	for t, c := range count {
-		if c > max {
-			max = c
+		if c > maxCount {
+			maxCount = c
 			top = t
 		}
 	}
